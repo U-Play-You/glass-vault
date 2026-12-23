@@ -1,0 +1,218 @@
+--- a/ssh.c
++++ b/ssh.c
+@@ -160,6 +160,7 @@
+ 
+ /* mux.c */
+ extern int muxserver_sock;
++extern int gv_mux_feed_fd;
+ extern u_int muxclient_command;
+ 
+ /* Prints a help message to the user.  This function never returns. */
+@@ -643,7 +644,25 @@
+ 	 * Discard other fds that are hanging around. These can cause problem
+ 	 * with backgrounded ssh processes started by ControlPersist.
+ 	 */
+-	closefrom(STDERR_FILENO + 1);
++	{
++		const char *gv_fd_env = getenv("GLASSVAULT_MUX_FEED_FD");
++		if (gv_fd_env != NULL && *gv_fd_env != '\0') {
++			char *endp = NULL;
++			long raw_fd = strtol(gv_fd_env, &endp, 10);
++			struct stat gv_st;
++			if (endp != NULL && *endp == '\0' && raw_fd >= 3 && raw_fd <= 64 &&
++			    fstat((int)raw_fd, &gv_st) == 0 && S_ISSOCK(gv_st.st_mode)) {
++				if ((int)raw_fd != 3) {
++					if (dup2((int)raw_fd, 3) == -1)
++						fatal("dup2 GlassVault mux feed fd failed");
++				}
++				(void)fcntl(3, F_SETFD, FD_CLOEXEC);
++				gv_mux_feed_fd = 3;
++			}
++			unsetenv("GLASSVAULT_MUX_FEED_FD");
++		}
++	}
++	closefrom(gv_mux_feed_fd == 3 ? 4 : STDERR_FILENO + 1);
+ 
+ 	__progname = ssh_get_progname(av[0]);
+ 
+--- a/mux.c
++++ b/mux.c
+@@ -84,6 +84,9 @@
+ 
+ /* fd to control socket */
+ int muxserver_sock = -1;
++
++/* Optional Glass Vault anonymous socketpair mux feed descriptor (zero-disk mode) */
++int gv_mux_feed_fd = -1;
+ 
+ /* client request id */
+ u_int muxclient_request_id = 0;
+@@ -541,6 +544,11 @@
+ mux_master_process_terminate(struct ssh *ssh, u_int rid,
+     Channel *c, struct sshbuf *m, struct sshbuf *reply)
+ {
++	if (gv_mux_feed_fd != -1) {
++		reply_error(reply, MUX_S_PERMISSION_DENIED, rid,
++		    "Blocked by Glass Vault mux policy");
++		return 0;
++	}
+ 	debug2_f("channel %d: terminate request", c->self);
+ 
+ 	if (options.control_master == SSHCTL_MASTER_ASK ||
+@@ -725,6 +733,12 @@
+ 	u_int lport, cport;
+ 	int r, i, ret = 0, freefwd = 1;
+ 
++	if (gv_mux_feed_fd != -1) {
++		reply_error(reply, MUX_S_PERMISSION_DENIED, rid,
++		    "Blocked by Glass Vault mux policy");
++		return 0;
++	}
++
+ 	memset(&fwd, 0, sizeof(fwd));
+ 
+ 	/* XXX - lport/cport check redundant */
+@@ -890,6 +904,12 @@
+ 	u_int ftype;
+ 	int r, i, ret = 0;
+ 	u_int lport, cport;
++
++	if (gv_mux_feed_fd != -1) {
++		reply_error(reply, MUX_S_PERMISSION_DENIED, rid,
++		    "Blocked by Glass Vault mux policy");
++		return 0;
++	}
+ 
+ 	memset(&fwd, 0, sizeof(fwd));
+ 
+@@ -1138,6 +1158,11 @@
+ mux_master_process_stop_listening(struct ssh *ssh, u_int rid,
+     Channel *c, struct sshbuf *m, struct sshbuf *reply)
+ {
++	if (gv_mux_feed_fd != -1) {
++		reply_error(reply, MUX_S_PERMISSION_DENIED, rid,
++		    "Blocked by Glass Vault mux policy");
++		return 0;
++	}
+ 	debug_f("channel %d: stop listening", c->self);
+ 
+ 	if (options.control_master == SSHCTL_MASTER_ASK ||
+@@ -1170,6 +1195,11 @@
+ {
+ 	int r;
+ 
++	if (gv_mux_feed_fd != -1) {
++		reply_error(reply, MUX_S_PERMISSION_DENIED, rid,
++		    "Blocked by Glass Vault mux policy");
++		return 0;
++	}
+ 	debug_f("channel %d: proxy request", c->self);
+ 
+ 	if (options.control_master == SSHCTL_MASTER_ASK ||
+@@ -1324,6 +1354,28 @@
+ 	char rbuf[16+1];
+ 	u_int i, r;
+ 	int oerrno;
++
++	if (gv_mux_feed_fd != -1 && options.control_master != SSHCTL_MASTER_NO) {
++		char ready = 'R';
++		ssize_t wn;
++		debug("setting up Glass Vault zero-disk anonymous mux listener");
++		muxserver_sock = gv_mux_feed_fd;
++		set_nonblock(muxserver_sock);
++		mux_listener_channel = channel_new(ssh, "mux listener",
++		    SSH_CHANNEL_MUX_LISTENER, muxserver_sock, muxserver_sock, -1,
++		    CHAN_TCP_WINDOW_DEFAULT, CHAN_TCP_PACKET_DEFAULT,
++		    0, "glassvault-anon-mux", 1);
++		mux_listener_channel->mux_rcb = mux_master_read_cb;
++		do {
++			wn = write(muxserver_sock, &ready, 1);
++		} while (wn == -1 && errno == EINTR);
++		if (wn != 1) {
++			debug_f("failed to signal ready byte on anon mux feed fd: %s",
++			    strerror(errno));
++			cleanup_exit(255);
++		}
++		return;
++	}
+ 
+ 	if (options.control_path == NULL ||
+ 	    options.control_master == SSHCTL_MASTER_NO)
+--- a/channels.c
++++ b/channels.c
+@@ -2616,6 +2616,8 @@
+ 	channel_post_mux_client_write(ssh, c);
+ }
+ 
++extern int gv_mux_feed_fd;
++
+ static void
+ channel_post_mux_listener(struct ssh *ssh, Channel *c)
+ {
+@@ -2628,6 +2630,58 @@
+ 
+ 	if ((c->io_ready & SSH_CHAN_IO_SOCK_R) == 0)
+ 		return;
++
++	if (gv_mux_feed_fd != -1 && c->sock == gv_mux_feed_fd) {
++		struct msghdr msg;
++		union {
++			struct cmsghdr hdr;
++			char buf[CMSG_SPACE(sizeof(int))];
++		} cmsgbuf;
++		struct cmsghdr *cmsg;
++		struct iovec vec;
++		struct stat peer_st;
++		char ch;
++		ssize_t n;
++		int passed_fd = -1;
++
++		memset(&msg, 0, sizeof(msg));
++		memset(&cmsgbuf, 0, sizeof(cmsgbuf));
++		vec.iov_base = &ch;
++		vec.iov_len = 1;
++		msg.msg_iov = &vec;
++		msg.msg_iovlen = 1;
++		msg.msg_control = cmsgbuf.buf;
++		msg.msg_controllen = sizeof(cmsgbuf.buf);
++		n = recvmsg(c->sock, &msg, MSG_DONTWAIT);
++		if (n == -1) {
++			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
++				return;
++			debug_f("anon mux feed recvmsg error: %s", strerror(errno));
++			cleanup_exit(0);
++		}
++		if (n == 0) {
++			debug_f("anon mux feed closed by daemon, exiting");
++			cleanup_exit(0);
++		}
++		cmsg = CMSG_FIRSTHDR(&msg);
++		if (cmsg == NULL || cmsg->cmsg_level != SOL_SOCKET ||
++		    cmsg->cmsg_type != SCM_RIGHTS ||
++		    cmsg->cmsg_len < CMSG_LEN(sizeof(int))) {
++			error_f("anon mux feed received invalid ancillary message");
++			return;
++		}
++		memcpy(&passed_fd, CMSG_DATA(cmsg), sizeof(passed_fd));
++		if (passed_fd < 0 || fstat(passed_fd, &peer_st) != 0 ||
++		    !S_ISSOCK(peer_st.st_mode)) {
++			if (passed_fd >= 0)
++				close(passed_fd);
++			error_f("anon mux feed received non-socket fd");
++			return;
++		}
++		newsock = passed_fd;
++		set_nonblock(newsock);
++		goto attach_mux_client;
++	}
+ 
+ 	debug("multiplexing control connection");
+ 
+@@ -2655,6 +2709,7 @@
+ 		close(newsock);
+ 		return;
+ 	}
++ attach_mux_client:
+ 	nc = channel_new(ssh, "mux-control", SSH_CHANNEL_MUX_CLIENT,
+ 	    newsock, newsock, -1, c->local_window_max,
+ 	    c->local_maxpacket, 0, "mux-control", 1);
