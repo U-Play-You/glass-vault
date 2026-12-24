@@ -36,7 +36,7 @@ enum AuditOutcomeFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "全部结果"
     case bypass = "免验证放行"
     case biometric = "Touch ID"
-    case lease = "租约复用"
+    case lease = "授权复用"
     case unlockedDevice = "设备已解锁"
     case blocked = "拒绝/拦截"
 

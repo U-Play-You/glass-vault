@@ -846,7 +846,7 @@ final class CLIVaultServer {
                         credential: snapshot.fileName,
                         target: "代理围栏 · \(policy.accountDisplayLabel) → \(policy.pinnedDomainsDisplay)",
                         outcome: .approvedLease,
-                        leaseSummary: "复用 CLI 凭据租约 · \(tierBadge)",
+                        leaseSummary: "复用 CLI 热沙盒授权 · \(tierBadge)",
                         verifiedPrincipal: verifiedPrincipalForAudit,
                         invocation: scrubbedInvocation
                     )
@@ -1246,7 +1246,7 @@ final class CLIVaultServer {
             } else if prepared.didEvaluatePolicy {
                 auditOutcome = .approvedBiometric
                 leaseDesc = (registeredWarmID != nil && chosenWarmTTL > 0)
-                    ? "新建租约 · 保活 \(AuthLeaseManager.formatRemaining(Int(chosenWarmTTL))) · \(tierTag)"
+                    ? "新建热沙盒 · 保活 \(AuthLeaseManager.formatRemaining(Int(chosenWarmTTL))) · \(tierTag)"
                     : "单次执行 · \(tierTag)"
             } else {
                 auditOutcome = .unlockedDevice

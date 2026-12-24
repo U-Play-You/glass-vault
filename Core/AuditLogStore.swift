@@ -32,7 +32,7 @@ enum AuditCategory: String, Codable, CaseIterable, Identifiable, Sendable {
 
 enum AuditOutcome: String, Codable, CaseIterable, Identifiable, Sendable {
     case approvedBiometric = "Touch ID"
-    case approvedLease = "租约复用"
+    case approvedLease = "授权复用"
     case unlockedDevice = "设备已解锁"
     case approvedBypass = "免验证放行"
     case tamperedBlocked = "封条拦截"
