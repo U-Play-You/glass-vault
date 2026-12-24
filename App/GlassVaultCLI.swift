@@ -867,7 +867,10 @@ extension GlassVaultMain {
                 i += 1
             }
         }
-        guard !host.isEmpty else { return 1 }
+        guard SSHTunnelManager.isSafeSSHTargetToken(host),
+              alias.isEmpty || SSHTunnelManager.isSafeSSHTargetToken(alias) else {
+            return 1
+        }
         guard let outer = ProcessInspector.findOuterSSHProcess(fromStartPID: getppid()) else {
             return 1
         }
@@ -972,7 +975,7 @@ extension GlassVaultMain {
             }
         }
 
-        let store = AuditLogStore()
+        let store = AuditLogStore(readOnly: true)
         guard !store.loadFailed else {
             fputs("glassvault history: cannot safely read audit log\n", stderr)
             return 1

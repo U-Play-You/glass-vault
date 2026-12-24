@@ -54,13 +54,13 @@ enum SocketIO {
             throw FileSecurityError.invalidDirectory(path)
         }
         var addr = addrVal
-        let oldMask = umask(0o177)
+        // Parent directory is already verified 0700 owned by getuid(), and chmod(0o600) + fstatat
+        // run BEFORE listen() below; avoiding process-global umask() prevents races with concurrent threads.
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.bind(fd, sa, addrLen)
             }
         }
-        _ = umask(oldMask)
         guard rc == 0 else {
             let err = errno
             close(fd)

@@ -22,6 +22,7 @@ jobs:
   build-and-release:
     name: Build, Test & Publish Release (macOS arm64)
     runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - name: Checkout repository with full history & tags
         uses: actions/checkout@v4

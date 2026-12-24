@@ -5,6 +5,7 @@ set -euo pipefail
 # from official OpenSSH Portable (`openssh-10.6p2`) for Glass Vault.
 
 OPENSSH_VERSION="${OPENSSH_VERSION:-10.6p2}"
+OPENSSH_SHA256="${OPENSSH_SHA256:-9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b}"
 OPENSSH_TARBALL="openssh-${OPENSSH_VERSION}.tar.gz"
 OPENSSH_URL="https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/${OPENSSH_TARBALL}"
 
@@ -35,9 +36,28 @@ fi
 
 /bin/mkdir -p "$SRC_ROOT"
 
+verify_tarball_sha256() {
+  local file="$1"
+  local actual
+  actual="$(/usr/bin/shasum -a 256 "$file" | /usr/bin/awk '{print $1}')"
+  if [[ "$actual" != "$OPENSSH_SHA256" ]]; then
+    echo "ERROR: SHA-256 mismatch for $file (expected $OPENSSH_SHA256, got $actual)" >&2
+    return 1
+  fi
+}
+
 if [[ ! -f "$TARBALL_PATH" ]]; then
   echo "==> Downloading ${OPENSSH_URL} ..."
-  /usr/bin/curl -fSL --retry 3 -o "$TARBALL_PATH" "$OPENSSH_URL"
+  TMP_TARBALL="${TARBALL_PATH}.tmp.$$"
+  /bin/rm -f "$TMP_TARBALL"
+  /usr/bin/curl -fSL --retry 3 -o "$TMP_TARBALL" "$OPENSSH_URL"
+  if ! verify_tarball_sha256 "$TMP_TARBALL"; then
+    /bin/rm -f "$TMP_TARBALL"
+    exit 1
+  fi
+  /bin/mv -f "$TMP_TARBALL" "$TARBALL_PATH"
+else
+  verify_tarball_sha256 "$TARBALL_PATH"
 fi
 
 if [[ ! -d "$SRC_DIR" ]]; then
@@ -84,11 +104,33 @@ if [[ -z "$LINK_LINE" ]]; then
   exit 1
 fi
 
-STATIC_LINK_CMD="${LINK_LINE//-lcrypto/$OPENSSL_DIR/lib/libcrypto.a}"
-STATIC_LINK_CMD="${STATIC_LINK_CMD//-L$OPENSSL_DIR\/lib/}"
-STATIC_LINK_CMD="${STATIC_LINK_CMD//-o ssh/-o $OUT_BIN}"
-echo "    $STATIC_LINK_CMD"
-eval "$STATIC_LINK_CMD"
+read -r -a LINK_TOKENS <<< "$LINK_LINE"
+STATIC_LINK_ARGS=()
+EXPECT_OUT=0
+for tok in "${LINK_TOKENS[@]}"; do
+  if [[ "$EXPECT_OUT" -eq 1 ]]; then
+    if [[ "$tok" == "ssh" ]]; then
+      STATIC_LINK_ARGS+=("$OUT_BIN")
+    else
+      STATIC_LINK_ARGS+=("$tok")
+    fi
+    EXPECT_OUT=0
+    continue
+  fi
+  if [[ "$tok" == "-o" ]]; then
+    STATIC_LINK_ARGS+=("-o")
+    EXPECT_OUT=1
+  elif [[ "$tok" == "-lcrypto" ]]; then
+    STATIC_LINK_ARGS+=("$OPENSSL_DIR/lib/libcrypto.a")
+  elif [[ "$tok" == "-L${OPENSSL_DIR}/lib" ]]; then
+    continue
+  else
+    STATIC_LINK_ARGS+=("$tok")
+  fi
+done
+printf '    %q' "${STATIC_LINK_ARGS[@]}"
+printf '\n'
+"${STATIC_LINK_ARGS[@]}"
 
 /usr/bin/strip -x "$OUT_BIN"
 /usr/bin/codesign --force --options runtime --sign "${GLASS_SIGN_IDENTITY:--}" --identifier "com.uplayyou.glassvault.vault-ssh" "$OUT_BIN"

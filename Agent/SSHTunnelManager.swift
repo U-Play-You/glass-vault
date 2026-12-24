@@ -448,13 +448,24 @@ final class SSHTunnelManager: ObservableObject {
         return registerDirectMasterForTesting(muxFeedFD: sv[0])
     }
 
+    /// Rejects empty tokens, leading `-` (OpenSSH CLI option injection), whitespace, or ASCII control chars.
+    static func isSafeSSHTargetToken(_ token: String) -> Bool {
+        guard !token.isEmpty, token.utf8.count <= 255, !token.hasPrefix("-") else {
+            return false
+        }
+        return token.utf8.allSatisfy { b in
+            b > 0x20 && b != 0x7F
+        }
+    }
+
     // MARK: - SSH Config Resolution (`vault-ssh -G`)
 
     private func resolveConfig(for target: String, fallbackHost: String, fallbackPort: Int, fallbackUser: String) -> ResolvedSSHConfig? {
-        guard FileManager.default.isExecutableFile(atPath: vaultSSHPath) else { return nil }
+        guard Self.isSafeSSHTargetToken(target),
+              FileManager.default.isExecutableFile(atPath: vaultSSHPath) else { return nil }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: vaultSSHPath)
-        proc.arguments = ["-F", sshConfigPath, "-G", target]
+        proc.arguments = ["-F", sshConfigPath, "-G", "--", target]
         var env = ProcessInfo.processInfo.environment
         env["VAULT_SSH_MANAGED_MASTER"] = "1"
         proc.environment = env
@@ -625,6 +636,10 @@ final class SSHTunnelManager: ObservableObject {
             }
         }
         let targetAlias = req.alias.isEmpty ? req.host : req.alias
+        guard Self.isSafeSSHTargetToken(req.host),
+              Self.isSafeSSHTargetToken(targetAlias) else {
+            return SSHEnsureResponse(outcome: .denied, message: "拒绝非法 SSH 目标名称")
+        }
         guard let resolved = resolveConfig(
             for: targetAlias,
             fallbackHost: req.host,
@@ -1353,9 +1368,15 @@ final class SSHTunnelManager: ObservableObject {
             "-o", "IdentitiesOnly=yes",
             "-o", "KexAlgorithms=\(kexList)",
         ]
+        guard Self.isSafeSSHTargetToken(config.alias) else {
+            close(feedPair[0]); close(feedPair[1])
+            close(errPipe[0]); close(errPipe[1])
+            return .failure("unsafe ssh target alias")
+        }
         if jumpTransportFD != nil {
             args.append(contentsOf: ["-o", "ProxyJump=none", "-o", "ProxyCommand=-"])
         }
+        args.append("--")
         args.append(config.alias)
 
         var env = ProcessInfo.processInfo.environment

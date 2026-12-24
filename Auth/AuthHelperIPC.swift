@@ -166,11 +166,16 @@ enum AuthHelperCodeIdentity {
 
     static func locateHelperBundle() -> (appBundlePath: String, executablePath: String, cdhash: Data, teamID: String?)? {
         let selfTeamID = inspectSelf()?.teamID
-        let candidates = [
-            Bundle.main.bundlePath + "/Contents/Helpers/GlassVaultAuthHelper.app",
-            "/Applications/Glass Vault.app/Contents/Helpers/GlassVaultAuthHelper.app",
-            FileManager.default.currentDirectoryPath + "/build/Glass Vault.app/Contents/Helpers/GlassVaultAuthHelper.app",
+        let mainBundlePath = Bundle.main.bundlePath
+        var candidates = [
+            mainBundlePath + "/Contents/Helpers/GlassVaultAuthHelper.app",
         ]
+        if !mainBundlePath.hasSuffix(".app") {
+            candidates.append("/Applications/Glass Vault.app/Contents/Helpers/GlassVaultAuthHelper.app")
+        }
+        #if DEBUG
+        candidates.append(FileManager.default.currentDirectoryPath + "/build/Glass Vault.app/Contents/Helpers/GlassVaultAuthHelper.app")
+        #endif
         for appPath in candidates {
             let exePath = appPath + "/Contents/MacOS/GlassVaultAuthHelper"
             guard FileManager.default.isExecutableFile(atPath: exePath),
@@ -258,6 +263,7 @@ final class AuthHelperChannel: @unchecked Sendable {
     private struct State {
         var fd: Int32
         var isClosed: Bool = false
+        var activeIOCount: Int = 0
         var sendKeyBytes: Data
         var recvKeyBytes: Data
         var sendSeq: UInt64 = 0
@@ -476,10 +482,12 @@ final class AuthHelperChannel: @unchecked Sendable {
 
         let (fd, keyData, seq): (Int32, Data, UInt64) = try stateLock.withLockUnchecked { st in
             guard !st.isClosed, st.fd >= 0 else { throw AuthHelperChannelError.closed }
+            st.activeIOCount += 1
             let next = st.sendSeq
             st.sendSeq &+= 1
             return (st.fd, st.sendKeyBytes, next)
         }
+        defer { endIO() }
         var keyCopy = keyData
         defer { ahZeroData(&keyCopy) }
 
@@ -510,10 +518,12 @@ final class AuthHelperChannel: @unchecked Sendable {
 
         let (fd, keyData, seq): (Int32, Data, UInt64) = try stateLock.withLockUnchecked { st in
             guard !st.isClosed, st.fd >= 0 else { throw AuthHelperChannelError.closed }
+            st.activeIOCount += 1
             let next = st.recvSeq
             st.recvSeq &+= 1
             return (st.fd, st.recvKeyBytes, next)
         }
+        defer { endIO() }
         var keyCopy = keyData
         defer { ahZeroData(&keyCopy) }
 
@@ -545,18 +555,44 @@ final class AuthHelperChannel: @unchecked Sendable {
         }
     }
 
-    func close() {
+    private func endIO() {
         let fdToClose: Int32 = stateLock.withLockUnchecked { st in
-            guard !st.isClosed else { return -1 }
-            st.isClosed = true
-            let old = st.fd
-            st.fd = -1
-            ahZeroData(&st.sendKeyBytes)
-            ahZeroData(&st.recvKeyBytes)
-            return old
+            st.activeIOCount -= 1
+            if st.isClosed && st.activeIOCount == 0 && st.fd >= 0 {
+                let old = st.fd
+                st.fd = -1
+                return old
+            }
+            return -1
         }
         if fdToClose >= 0 {
-            _ = Darwin.shutdown(fdToClose, SHUT_RDWR)
+            _ = Darwin.close(fdToClose)
+        }
+    }
+
+    func close() {
+        let (fdToShutdown, fdToClose): (Int32, Int32) = stateLock.withLockUnchecked { st in
+            let current = st.fd
+            guard !st.isClosed else {
+                if st.activeIOCount == 0 && current >= 0 {
+                    st.fd = -1
+                    return (-1, current)
+                }
+                return (-1, -1)
+            }
+            st.isClosed = true
+            ahZeroData(&st.sendKeyBytes)
+            ahZeroData(&st.recvKeyBytes)
+            if st.activeIOCount == 0 && current >= 0 {
+                st.fd = -1
+                return (current, current)
+            }
+            return (current, -1)
+        }
+        if fdToShutdown >= 0 {
+            _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        }
+        if fdToClose >= 0 {
             _ = Darwin.close(fdToClose)
         }
     }

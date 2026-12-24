@@ -228,7 +228,8 @@ private struct VaultDetailPaneView: View {
                 secretsDir: secretsDir,
                 identityPath: identityPath,
                 existingSummary: nil,
-                leaseManager: leaseManager
+                leaseManager: leaseManager,
+                warmSandboxManager: warmSandboxManager
             ) { savedPath in
                 vm.reloadCLISecrets(secretsDir: secretsDir, selectingPath: savedPath)
             }
@@ -244,7 +245,8 @@ private struct VaultDetailPaneView: View {
                     secretsDir: secretsDir,
                     identityPath: identityPath,
                     existingSummary: target,
-                    leaseManager: leaseManager
+                    leaseManager: leaseManager,
+                    warmSandboxManager: warmSandboxManager
                 ) { savedPath in
                     vm.editingSecretSummary = nil
                     vm.reloadCLISecrets(secretsDir: secretsDir, selectingPath: savedPath)

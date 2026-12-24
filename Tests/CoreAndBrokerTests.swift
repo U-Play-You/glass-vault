@@ -533,7 +533,93 @@ extension GlassVaultTestsMain {
                && multiURLOut.contains("[REDACTED]"),
                "scrubURLOrText missed secret in second URL query: \(multiURLOut)")
 
-        print("  OK: AuditSanitizer + MagpieRedactor parity + 30-day rolling JSONL persistence & pruning passed")
+        // Regression (#1): WAL checkpoint mutating main DB mtime/size on the SAME inode + readOnly CLI reader
+        // must NOT disable daemon audit persistence.
+        do {
+            let walPath = auditDir + "/wal-checkpoint.sqlite"
+            let walWriter = AuditLogStore(logPath: walPath, keyProvider: keyProvider, maxEntries: 100)
+            append(walWriter)
+            append(walWriter)
+            // Force a WAL checkpoint via a separate SQLite handle to mutate main DB mtime & size on the same inode
+            var cpDB: OpaquePointer? = nil
+            expect(sqlite3_open_v2(walPath, &cpDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, "checkpoint db open")
+            if let cpDB {
+                _ = sqlite3_exec(cpDB, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
+                sqlite3_close_v2(cpDB)
+            }
+            // Read-only CLI reader must succeed without mutating or breaking the writer
+            let roReader = AuditLogStore(logPath: walPath, keyProvider: keyProvider, readOnly: true)
+            expect(!roReader.loadFailed && roReader.snapshot().count == 2, "readOnly AuditLogStore should read 2 rows cleanly")
+            // Writer must still persist new events on the same inode after WAL checkpoint
+            append(walWriter)
+            expect(!walWriter.loadFailed, "AuditLogStore must keep persisting after WAL checkpoint mutates mtime/size")
+            let verifyRO = AuditLogStore(logPath: walPath, keyProvider: keyProvider, readOnly: true)
+            expect(!verifyRO.loadFailed && verifyRO.snapshot().count == 3, "3rd event must persist after WAL checkpoint")
+            for s in ["", "-wal", "-shm"] { _ = unlink(walPath + s) }
+        }
+
+        // Regression (#2): SSHTunnelManager.isSafeSSHTargetToken must block leading `-` option injection, whitespace & control chars
+        for unsafeTarget in ["", "-oProxyCommand=id", "-G", "--help", "host name", "host\nfoo", "host\tbar", "host\u{7F}"] {
+            expect(!SSHTunnelManager.isSafeSSHTargetToken(unsafeTarget),
+                   "isSafeSSHTargetToken must reject unsafe target: \(unsafeTarget.debugDescription)")
+        }
+        for safeTarget in ["github.com", "aliyun-sh", "prod_web-01.internal", "10.0.0.1", "2001:db8::1"] {
+            expect(SSHTunnelManager.isSafeSSHTargetToken(safeTarget),
+                   "isSafeSSHTargetToken must accept safe target: \(safeTarget)")
+        }
+
+        // Regression (#5): AuthHelperChannel concurrent close() while blocked in receiveRawPayload wakes cleanly
+        if let selfIdentity = AuthHelperCodeIdentity.inspectSelf() {
+            var sv: [Int32] = [-1, -1]
+            expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0, "socketpair for AuthHelperChannel test")
+            let parentFD = sv[0]
+            let childFD = sv[1]
+            var childCh: AuthHelperChannel? = nil
+            let hsGroup = DispatchGroup()
+            hsGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                childCh = try? AuthHelperChannel.handshakeForTesting(
+                    fd: childFD,
+                    isParent: false,
+                    expectedPeerPID: getpid(),
+                    expectedPeerIdentifier: selfIdentity.identifier,
+                    expectedPeerCDHash: selfIdentity.cdhash,
+                    expectedTeamID: selfIdentity.teamID,
+                    selfCDHash: selfIdentity.cdhash,
+                    timeoutMs: 3_000
+                )
+                hsGroup.leave()
+            }
+            let parentCh = try! AuthHelperChannel.handshakeForTesting(
+                fd: parentFD,
+                isParent: true,
+                expectedPeerPID: getpid(),
+                expectedPeerIdentifier: selfIdentity.identifier,
+                expectedPeerCDHash: selfIdentity.cdhash,
+                expectedTeamID: selfIdentity.teamID,
+                selfCDHash: selfIdentity.cdhash,
+                timeoutMs: 3_000
+            )
+            hsGroup.wait()
+            expect(childCh != nil, "AuthHelperChannel test handshake should succeed")
+            let recvDone = DispatchSemaphore(value: 0)
+            var recvThrew = false
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    _ = try parentCh.receiveRawPayload(timeoutMs: 3_000)
+                } catch {
+                    recvThrew = true
+                }
+                recvDone.signal()
+            }
+            usleep(30_000)
+            parentCh.close()
+            expect(recvDone.wait(timeout: .now() + 2.0) == .success && recvThrew,
+                   "Blocked receiveRawPayload must wake and throw on concurrent close()")
+            childCh?.close()
+        }
+
+        print("  OK: AuditSanitizer + MagpieRedactor parity + 30-day rolling SQLite persistence & pruning passed")
     }
 
     /// 1:1 parity suite ported from `yetone/magpie/internal/redact` (`scrub_test.go`, `cloudflare_test.go`,

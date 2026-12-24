@@ -118,6 +118,7 @@ enum VaultAccountService {
     static func saveAccount(
         _ request: SaveRequest,
         leaseManager: AuthLeaseManager? = nil,
+        warmSandboxManager: WarmCLISandboxManager? = nil,
         laContextProvider: ((_ requiresStrictBiometry: Bool, _ reason: String) throws -> LAContext)? = nil
     ) throws -> SaveResult {
         try FileSecurity.ensurePrivateDirectory(request.secretsDir, mode: 0o700)
@@ -173,7 +174,8 @@ enum VaultAccountService {
             var rawDecrypted = try VLTContainerEngine.decrypt(
                 ageData: previous.ciphertext,
                 identities: oldIds,
-                laContext: oldProtection.requiresAuthentication ? laCtx : nil
+                laContext: oldProtection.requiresAuthentication ? laCtx : nil,
+                sealKeyPath: request.sealKeyPath
             )
             defer { zeroData(&rawDecrypted) }
             var verifiedOldSnapshot = try VLTSnapshotPayload.decode(from: rawDecrypted)
@@ -244,11 +246,13 @@ enum VaultAccountService {
 
         if let newBase = FileSecurity.canonicalSecretBaseKey(fileName: request.finalName, under: request.secretsDir) {
             leaseManager?.lockBaseResource(newBase)
+            warmSandboxManager?.closeSandbox(forBaseKey: newBase)
         }
         if let oldPath = existingPath, oldPath != destPath {
             let oldFile = (oldPath as NSString).lastPathComponent
             if let oldBase = FileSecurity.canonicalSecretBaseKey(fileName: oldFile, under: request.secretsDir) {
                 leaseManager?.lockBaseResource(oldBase)
+                warmSandboxManager?.closeSandbox(forBaseKey: oldBase)
             }
             if let previous {
                 let dirFD = try FileSecurity.openVerifiedPrivateDirectory(request.secretsDir)

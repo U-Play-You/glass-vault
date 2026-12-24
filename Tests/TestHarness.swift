@@ -183,7 +183,7 @@ enum GlassVaultTestsMain {
         }
 
         if matches("audit", "core") {
-            print("=== [7/7] AuditSanitizer + 30-Day Rolling JSONL AuditLogStore ===")
+            print("=== [7/7] AuditSanitizer + 30-Day Rolling SQLite AuditLogStore ===")
             testAuditLogAndSanitizer(tmpRoot: tmpRoot)
         }
 

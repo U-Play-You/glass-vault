@@ -149,7 +149,7 @@
  static void
  channel_post_mux_listener(struct ssh *ssh, Channel *c)
  {
-@@ -2628,6 +2630,58 @@
+@@ -2628,6 +2630,67 @@
  
  	if ((c->io_ready & SSH_CHAN_IO_SOCK_R) == 0)
  		return;
@@ -186,6 +186,10 @@
 +			debug_f("anon mux feed closed by daemon, exiting");
 +			cleanup_exit(0);
 +		}
++		if ((msg.msg_flags & MSG_CTRUNC) != 0) {
++			error_f("anon mux feed ancillary message truncated");
++			return;
++		}
 +		cmsg = CMSG_FIRSTHDR(&msg);
 +		if (cmsg == NULL || cmsg->cmsg_level != SOL_SOCKET ||
 +		    cmsg->cmsg_type != SCM_RIGHTS ||
@@ -202,13 +206,18 @@
 +			return;
 +		}
 +		newsock = passed_fd;
++		if (fcntl(newsock, F_SETFD, FD_CLOEXEC) == -1) {
++			error_f("anon mux feed failed to set FD_CLOEXEC: %s", strerror(errno));
++			close(newsock);
++			return;
++		}
 +		set_nonblock(newsock);
 +		goto attach_mux_client;
 +	}
  
  	debug("multiplexing control connection");
  
-@@ -2655,6 +2709,7 @@
+@@ -2655,6 +2718,7 @@
  		close(newsock);
  		return;
  	}

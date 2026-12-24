@@ -863,15 +863,24 @@ enum ManagedBrewStoreRunner {
                 $0.cancelled = true
                 return $0.childPID
             }
+            // Send Ctrl-C (`0x03`) through the PTY first so the kernel line discipline
+            // delivers SIGINT to the entire foreground process group, including cross-UID
+            // `sudo` / `brewvault` children where `kill()` from our UID returns EPERM.
+            sendInterrupt()
             guard pid > 1 else { return }
-            _ = Darwin.kill(-pid, SIGTERM)
-            _ = Darwin.kill(pid, SIGTERM)
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
                 guard let self else { return }
                 let stillOpen = self.state.withLock { !$0.closed }
-                if stillOpen {
-                    _ = Darwin.kill(-pid, SIGKILL)
-                    _ = Darwin.kill(pid, SIGKILL)
+                guard stillOpen else { return }
+                _ = Darwin.kill(-pid, SIGTERM)
+                _ = Darwin.kill(pid, SIGTERM)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(800)) { [weak self] in
+                    guard let self else { return }
+                    let stillRunning = self.state.withLock { !$0.closed }
+                    if stillRunning {
+                        _ = Darwin.kill(-pid, SIGKILL)
+                        _ = Darwin.kill(pid, SIGKILL)
+                    }
                 }
             }
         }

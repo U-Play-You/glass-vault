@@ -169,6 +169,7 @@ final class AuditLogStore: ObservableObject {
     let keyProvider: AuditLogKeyProvider
     let retentionDays: Int
     let maxEntries: Int
+    let readOnly: Bool
 
     private let lineEncoder: JSONEncoder = {
         let encoder = JSONEncoder()
@@ -213,12 +214,14 @@ final class AuditLogStore: ObservableObject {
         logPath: String = VaultPaths.auditLogPath,
         keyProvider: AuditLogKeyProvider? = nil,
         retentionDays: Int = 30,
-        maxEntries: Int = 10_000
+        maxEntries: Int = 10_000,
+        readOnly: Bool = false
     ) {
         self.logPath = logPath
         self.keyProvider = keyProvider ?? .hardwareSE(keyPath: AuditLogKeyProvider.defaultKeyPath(forLogPath: logPath))
         self.retentionDays = max(1, retentionDays)
         self.maxEntries = max(10, maxEntries)
+        self.readOnly = readOnly
         load()
         let (failed, tamper) = stateLock.withLockUnchecked { ($0.failedToLoad, $0.tamperReason) }
         displayedLoadFailed = failed
@@ -293,7 +296,7 @@ final class AuditLogStore: ObservableObject {
 
         var identity = mainCheck.identity
         if !mainCheck.exists {
-            guard createIfMissing else {
+            guard !readOnly, createIfMissing else {
                 throw FileSecurityError.disallowedSecretPath(logPath)
             }
             let fd = openat(dirFD, fileName, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -315,7 +318,7 @@ final class AuditLogStore: ObservableObject {
         }
 
         var handle: OpaquePointer? = nil
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        let flags = (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE) | SQLITE_OPEN_FULLMUTEX
         let rc = sqlite3_open_v2(logPath, &handle, flags, nil)
         guard rc == SQLITE_OK, let db = handle else {
             if let handle { sqlite3_close_v2(handle) }
@@ -324,28 +327,38 @@ final class AuditLogStore: ObservableObject {
 
         do {
             try Self.execSQL(db, "PRAGMA busy_timeout = 5000;")
-            try Self.execSQL(db, "PRAGMA temp_store = MEMORY;")
-            try Self.execSQL(db, "PRAGMA secure_delete = ON;")
-            if createIfMissing {
-                try Self.execSQL(db, "PRAGMA journal_mode = WAL;")
-                try Self.execSQL(db, "PRAGMA synchronous = FULL;")
-                try Self.execSQL(db, """
-                    CREATE TABLE IF NOT EXISTS audit_events (
-                        seq        INTEGER PRIMARY KEY,
-                        day_key    INTEGER NOT NULL,
-                        prev_hash  BLOB NOT NULL,
-                        entry_hash BLOB NOT NULL,
-                        payload    BLOB NOT NULL
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_audit_day ON audit_events(day_key);
-                    """)
+            if readOnly {
+                try Self.execSQL(db, "PRAGMA query_only = ON;")
+            } else {
+                try Self.execSQL(db, "PRAGMA temp_store = MEMORY;")
+                try Self.execSQL(db, "PRAGMA secure_delete = ON;")
+                if createIfMissing {
+                    try Self.execSQL(db, "PRAGMA journal_mode = WAL;")
+                    try Self.execSQL(db, "PRAGMA synchronous = FULL;")
+                    try Self.execSQL(db, """
+                        CREATE TABLE IF NOT EXISTS audit_events (
+                            seq        INTEGER PRIMARY KEY,
+                            day_key    INTEGER NOT NULL,
+                            prev_hash  BLOB NOT NULL,
+                            entry_hash BLOB NOT NULL,
+                            payload    BLOB NOT NULL
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_audit_day ON audit_events(day_key);
+                        """)
+                }
             }
         } catch {
             sqlite3_close_v2(db)
             throw error
         }
 
-        Self.tightenSidecarPermissions(dbPath: logPath)
+        if !readOnly {
+            Self.tightenSidecarPermissions(dbPath: logPath)
+        }
+        var postOpenStat = stat()
+        if lstat(logPath, &postOpenStat) == 0 {
+            identity = FileIdentity.fromStat(postOpenStat)
+        }
         state.db = db
         state.persistedFile = identity
         return db
@@ -381,7 +394,13 @@ final class AuditLogStore: ObservableObject {
         guard let expected = state.persistedFile else { return true }
         var st = stat()
         guard lstat(logPath, &st) == 0 else { return false }
-        return expected.matchesPrivateFile(st)
+        let isRegular = (st.st_mode & S_IFMT) == S_IFREG
+        let isPrivate = st.st_uid == getuid() && (st.st_mode & 0o077) == 0 && st.st_nlink == 1
+        // Under SQLite WAL mode, auto-checkpoint and crash recovery legitimately mutate main DB
+        // mtime/size on the SAME inode. Enforce immutable (dev, inode) + strict private regular-file
+        // attributes while letting GVA1 row-level HMAC/AEAD chains detect any content tampering.
+        let sameInode = (st.st_dev == expected.dev && UInt64(st.st_ino) == expected.inode)
+        return isRegular && isPrivate && sameInode && st.st_size <= Self.maxDatabaseBytes
     }
 
     // Strictly validates every row in `audit_events` along its per-day `GVA1` encrypted hash chain.
@@ -521,6 +540,14 @@ final class AuditLogStore: ObservableObject {
             if parsed.count > maxEntries {
                 parsed.removeFirst(parsed.count - maxEntries)
             }
+            var postLoadStat = stat()
+            if lstat(logPath, &postLoadStat) == 0 {
+                state.persistedFile = FileIdentity.fromStat(postLoadStat)
+            }
+            if readOnly, let openDB = state.db {
+                sqlite3_close_v2(openDB)
+                state.db = nil
+            }
             state.cipher = cipher
             state.chronological = parsed
             state.lastHashByDay = lastHashByDay
@@ -646,7 +673,7 @@ final class AuditLogStore: ObservableObject {
             state.lastSeq = seq
             let prevHash = state.lastHashByDay[dayKey] ?? AuditLogCipher.zeroHash
 
-            if !state.failedToLoad {
+            if !readOnly && !state.failedToLoad {
                 do {
                     if state.persistedFile != nil && !verifyInodeMatchesLocked(state) {
                         throw FileSecurityError.disallowedSecretPath(logPath)

@@ -636,6 +636,7 @@ struct EncryptSecretSheet: View {
     let identityPath: String
     let existingSummary: VLTFileSummary?
     var leaseManager: AuthLeaseManager? = nil
+    var warmSandboxManager: WarmCLISandboxManager? = nil
     var onSaved: (String) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -646,12 +647,14 @@ struct EncryptSecretSheet: View {
         identityPath: String,
         existingSummary: VLTFileSummary? = nil,
         leaseManager: AuthLeaseManager? = nil,
+        warmSandboxManager: WarmCLISandboxManager? = nil,
         onSaved: @escaping (String) -> Void
     ) {
         self.secretsDir = secretsDir
         self.identityPath = identityPath
         self.existingSummary = existingSummary
         self.leaseManager = leaseManager
+        self.warmSandboxManager = warmSandboxManager
         self.onSaved = onSaved
         _vm = StateObject(wrappedValue: EncryptSecretViewModel(existingSummary: existingSummary))
     }
@@ -1209,10 +1212,15 @@ struct EncryptSecretSheet: View {
 
         vm.isAuthenticating = true
         let lmRef = leaseManager
+        let sbRef = warmSandboxManager
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let result = try VaultAccountService.saveAccount(saveRequest, leaseManager: lmRef)
+                let result = try VaultAccountService.saveAccount(
+                    saveRequest,
+                    leaseManager: lmRef,
+                    warmSandboxManager: sbRef
+                )
                 DispatchQueue.main.async {
                     vm.isAuthenticating = false
                     vm.clearSensitiveInput()
