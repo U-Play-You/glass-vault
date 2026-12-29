@@ -1805,6 +1805,93 @@ extension GlassVaultTestsMain {
             let replyStr = recvN > 0 ? String(decoding: recvBuf[0..<recvN], as: UTF8.self) : ""
             expect(replyStr == "ECHO:PING|FD:SCM-OK" && mockMasterFDSeen.withLockUnchecked({ $0 }) == "SCM-OK",
                    "19.4c2: mux gateway relay mismatch: \(replyStr)")
+
+            // (c3) Regression: Concurrent mux relay teardown must NOT race `activeBridgeFDs` (SIGSEGV in Set.remove)
+            for round in 0..<12 {
+                var stressFeed: [Int32] = [-1, -1]
+                expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &stressFeed) == 0, "19.4c3: socketpair failed")
+                let mockGroup = DispatchGroup()
+                let openedBridgeFDs = OSAllocatedUnfairLock<[Int32]>(initialState: [])
+                let feedReadFD = stressFeed[1]
+                mockGroup.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer {
+                        close(feedReadFD)
+                        mockGroup.leave()
+                    }
+                    let cmsgSize = ((MemoryLayout<cmsghdr>.size + 3) & ~3) + MemoryLayout<Int32>.size
+                    while true {
+                        var dummy: UInt8 = 0
+                        var ctrl = [UInt8](repeating: 0, count: cmsgSize)
+                        var receivedFD: Int32 = -1
+                        let n: Int = ctrl.withUnsafeMutableBytes { cb in
+                            withUnsafeMutableBytes(of: &dummy) { db in
+                                var iov = iovec(iov_base: db.baseAddress, iov_len: 1)
+                                var msg = msghdr()
+                                msg.msg_iov = withUnsafeMutablePointer(to: &iov) { $0 }
+                                msg.msg_iovlen = 1
+                                msg.msg_control = cb.baseAddress
+                                msg.msg_controllen = socklen_t(cb.count)
+                                let r = recvmsg(feedReadFD, &msg, 0)
+                                if r > 0 && msg.msg_controllen >= socklen_t(cmsgSize) {
+                                    let hdrAlign = (MemoryLayout<cmsghdr>.size + 3) & ~3
+                                    receivedFD = cb.loadUnaligned(fromByteOffset: hdrAlign, as: Int32.self)
+                                }
+                                return r
+                            }
+                        }
+                        if n <= 0 || receivedFD < 0 { break }
+                        let bfd = receivedFD
+                        openedBridgeFDs.withLockUnchecked { $0.append(bfd) }
+                        mockGroup.enter()
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            defer {
+                                close(bfd)
+                                mockGroup.leave()
+                            }
+                            sendMuxPkt(bfd, helloPkt)
+                            _ = recvMuxPkt(bfd) // client HELLO
+                            _ = recvMuxPkt(bfd) // MUX_C_NEW_SESSION
+                            // Hold open until gateway tears down the tunnel via shutdown(SHUT_RDWR)
+                            var sink = [UInt8](repeating: 0, count: 16)
+                            while Darwin.read(bfd, &sink, sink.count) > 0 {}
+                        }
+                    }
+                }
+
+                let stressTid = p2TunnelMgr.registerDirectMasterForTesting(muxFeedFD: stressFeed[0])
+                var clientFDs: [Int32] = []
+                for idx in 0..<8 {
+                    p2TunnelMgr.registerPendingRouteForTesting(pid: getpid(), startMicros: selfStartMicros, tunnelID: stressTid)
+                    let cfd = connectMux()
+                    expect(cfd >= 0, "19.4c3: round \(round) client \(idx) connectMux failed")
+                    _ = recvMuxPkt(cfd)
+                    sendMuxPkt(cfd, helloPkt)
+                    var sessPkt = Data(); putU32(0x1000_0002, into: &sessPkt); putU32(UInt32(100 + idx), into: &sessPkt)
+                    sendMuxPkt(cfd, sessPkt)
+                    clientFDs.append(cfd)
+                }
+                // Let relay threads insert into `activeBridgeFDs` and block in `poll`
+                usleep(15_000)
+                // Tear down concurrently while all 8 relay threads wake and remove their FDs
+                p2TunnelMgr.disconnectTunnel(id: stressTid)
+                let readDone = DispatchGroup()
+                for cfd in clientFDs {
+                    readDone.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        var buf = [UInt8](repeating: 0, count: 16)
+                        while Darwin.read(cfd, &buf, buf.count) > 0 {}
+                        close(cfd)
+                        readDone.leave()
+                    }
+                }
+                expect(readDone.wait(timeout: .now() + 3.0) == .success,
+                       "19.4c3: round \(round) mux clients must exit cleanly on concurrent disconnectTunnel")
+                expect(mockGroup.wait(timeout: .now() + 3.0) == .success,
+                       "19.4c3: round \(round) mock master must exit cleanly when muxFeedFD closes")
+                expect(!p2TunnelMgr.currentSnapshots().contains(where: { $0.id == stressTid }),
+                       "19.4c3: round \(round) disconnected tunnel must be removed from snapshots")
+            }
         }
 
         // 20. On-Demand `GlassVaultAuthHelper.app` Encrypted Unnamed Socketpair IPC, Mutual CDHash Pinning & Direction-B `LAContext`

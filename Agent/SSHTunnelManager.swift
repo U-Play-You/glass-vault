@@ -108,12 +108,12 @@ final class SSHTunnelManager: ObservableObject {
         let keyName: String
         let kexMode: TunnelKEXMode
         let pid: pid_t
-        let muxFeedFD: Int32
+        var muxFeedFD: Int32
         let feedLock = OSAllocatedUnfairLock()
-        let stderrReadFD: Int32
+        var stderrReadFD: Int32
         let stderrSource: DispatchSourceRead?
         let exitSource: DispatchSourceProcess?
-        let jumpControlFD: Int32?
+        var jumpControlFD: Int32?
         let originBypassID: UUID?
         let createdAt: Date
         var monotonicExpirationNs: UInt64
@@ -1112,15 +1112,19 @@ final class SSHTunnelManager: ObservableObject {
             isSingleSession: (chosenTTL <= 0)
         )
 
+        var replacedEntry: ActiveTunnelEntry? = nil
         lock.lock()
         if let oldID = tunnelIDByRouteKey.removeValue(forKey: routeKey),
            let oldEntry = tunnelsByID.removeValue(forKey: oldID) {
-            terminateTunnelEntry(oldEntry)
+            replacedEntry = oldEntry
         }
         tunnelsByID[tunnelID] = entry
         tunnelIDByRouteKey[routeKey] = tunnelID
         publishLocked()
         lock.unlock()
+        if let replacedEntry {
+            terminateTunnelEntry(replacedEntry)
+        }
 
         let leaseSummary: String
         if committed.originBypassID != nil {
@@ -1289,7 +1293,7 @@ final class SSHTunnelManager: ObservableObject {
         for fd in ctrlPair + dataPair { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
 
         let fed = jumpEntry.feedLock.withLockUnchecked { () -> Bool in
-            guard !jumpEntry.isTerminated, jumpEntry.muxFeedFD >= 0 else { return false }
+            guard jumpEntry.muxFeedFD >= 0 else { return false }
             return Self.sendFD(ctrlPair[1], over: jumpEntry.muxFeedFD)
         }
         close(ctrlPair[1])
@@ -1589,7 +1593,7 @@ final class SSHTunnelManager: ObservableObject {
         _ = fcntl(bridgePair[0], F_SETFD, FD_CLOEXEC)
         _ = fcntl(bridgePair[1], F_SETFD, FD_CLOEXEC)
         let fed = entry.feedLock.withLockUnchecked { () -> Bool in
-            guard !entry.isTerminated, entry.muxFeedFD >= 0 else { return false }
+            guard entry.muxFeedFD >= 0 else { return false }
             return Self.sendFD(bridgePair[1], over: entry.muxFeedFD)
         }
         close(bridgePair[1])
@@ -1622,16 +1626,24 @@ final class SSHTunnelManager: ObservableObject {
         }
 
         lock.lock()
-        entry.activeBridgeFDs.insert(clientFD)
-        entry.activeBridgeFDs.insert(masterFD)
+        let alreadyTerminated = entry.isTerminated
+        if !alreadyTerminated {
+            entry.activeBridgeFDs.insert(clientFD)
+            entry.activeBridgeFDs.insert(masterFD)
+        }
         lock.unlock()
+        if alreadyTerminated {
+            close(clientFD)
+            close(masterFD)
+            return
+        }
 
         relayBidirectionalWithSCMRights(fdA: clientFD, fdB: masterFD)
 
         lock.lock()
         entry.activeBridgeFDs.remove(clientFD)
         entry.activeBridgeFDs.remove(masterFD)
-        let shouldTearDownSingle = entry.isSingleSession && entry.activeBridgeFDs.isEmpty
+        let shouldTearDownSingle = entry.isSingleSession && !entry.isTerminated && entry.activeBridgeFDs.isEmpty
         if shouldTearDownSingle {
             tunnelsByID.removeValue(forKey: entry.id)
             if tunnelIDByRouteKey[entry.routeKey] == entry.id {
@@ -2058,6 +2070,38 @@ final class SSHTunnelManager: ObservableObject {
         return entry
     }
 
+    /// Must be called while holding `lock`. Returns `true` only on the first termination transition.
+    private func markTerminatedAndShutdownBridgesLocked(_ entry: ActiveTunnelEntry) -> Bool {
+        guard !entry.isTerminated else { return false }
+        entry.isTerminated = true
+        // Non-blocking shutdown inside `lock` guarantees every active relay FD is shut down
+        // strictly BEFORE `handleMuxClient` can acquire `lock`, remove the FD, and `close()` it.
+        for fd in entry.activeBridgeFDs {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        }
+        entry.activeBridgeFDs.removeAll()
+        return true
+    }
+
+    private func closeEntryResourcesUnlocked(_ entry: ActiveTunnelEntry) {
+        entry.exitSource?.cancel()
+        entry.stderrSource?.cancel()
+        entry.feedLock.withLockUnchecked {
+            if entry.stderrSource == nil && entry.stderrReadFD >= 0 {
+                close(entry.stderrReadFD)
+                entry.stderrReadFD = -1
+            }
+            if entry.muxFeedFD >= 0 {
+                close(entry.muxFeedFD)
+                entry.muxFeedFD = -1
+            }
+            if let jfd = entry.jumpControlFD, jfd >= 0 {
+                close(jfd)
+                entry.jumpControlFD = nil
+            }
+        }
+    }
+
     private func handleTunnelProcessExited(id: UUID) {
         lock.lock()
         guard let entry = tunnelsByID.removeValue(forKey: id) else {
@@ -2067,32 +2111,22 @@ final class SSHTunnelManager: ObservableObject {
         if tunnelIDByRouteKey[entry.routeKey] == id {
             tunnelIDByRouteKey.removeValue(forKey: entry.routeKey)
         }
-        entry.isTerminated = true
-        let bridgeFDs = entry.activeBridgeFDs
-        entry.activeBridgeFDs.removeAll()
+        let shouldCleanup = markTerminatedAndShutdownBridgesLocked(entry)
         publishLocked()
         lock.unlock()
-        for fd in bridgeFDs { _ = Darwin.shutdown(fd, SHUT_RDWR) }
-        entry.exitSource?.cancel()
-        entry.stderrSource?.cancel()
-        if entry.stderrSource == nil && entry.stderrReadFD >= 0 { close(entry.stderrReadFD) }
-        entry.feedLock.withLockUnchecked {
-            if entry.muxFeedFD >= 0 { close(entry.muxFeedFD) }
+        if shouldCleanup {
+            closeEntryResourcesUnlocked(entry)
         }
-        if let jfd = entry.jumpControlFD, jfd >= 0 { close(jfd) }
     }
 
+    /// Must be called WITHOUT holding `lock`.
     private func terminateTunnelEntry(_ entry: ActiveTunnelEntry) {
-        entry.isTerminated = true
-        for fd in entry.activeBridgeFDs { _ = Darwin.shutdown(fd, SHUT_RDWR) }
-        entry.activeBridgeFDs.removeAll()
-        entry.exitSource?.cancel()
-        entry.stderrSource?.cancel()
-        if entry.stderrSource == nil && entry.stderrReadFD >= 0 { close(entry.stderrReadFD) }
-        entry.feedLock.withLockUnchecked {
-            if entry.muxFeedFD >= 0 { close(entry.muxFeedFD) }
-        }
-        if let jfd = entry.jumpControlFD, jfd >= 0 { close(jfd) }
+        lock.lock()
+        let shouldCleanup = markTerminatedAndShutdownBridgesLocked(entry)
+        lock.unlock()
+        guard shouldCleanup else { return }
+
+        closeEntryResourcesUnlocked(entry)
         let pid = entry.pid
         if pid > 0 && (kill(pid, 0) == 0 || errno == EPERM) {
             _ = kill(pid, SIGTERM)
